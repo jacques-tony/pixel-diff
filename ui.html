@@ -1,0 +1,300 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Figma AI Audit Plugin</title>
+    <style>
+      :root { font-family: Inter, sans-serif; }
+      body { margin: 16px; color: #1f2937; }
+      h1 { font-size: 16px; margin: 0 0 12px; }
+      .field { margin-bottom: 14px; }
+      label { display:block; font-size:12px; margin-bottom: 6px; color:#4b5563; }
+      input[type="file"], input[type="url"], input[type="text"], button {
+        width: 100%; box-sizing: border-box; font-size: 12px;
+      }
+      input[type="file"], input[type="url"], input[type="text"], input[type="range"] {
+        border: 1px solid #d1d5db; border-radius: 8px; padding: 8px;
+      }
+      .inline { display:flex; align-items:center; gap:8px; }
+      button {
+        border: 0; border-radius: 10px; padding: 10px 12px; cursor: pointer;
+        background: #2563eb; color: white; font-weight: 600;
+      }
+      button:disabled { background: #9ca3af; cursor: not-allowed; }
+      #status { background:#f3f4f6; border-radius:8px; padding:8px; font-size:12px; min-height: 18px; }
+      .muted { color:#6b7280; font-size:11px; }
+    </style>
+  </head>
+  <body>
+    <h1>🔎 Figma AI Audit Plugin</h1>
+
+    <div class="field">
+      <button id="selectFrameBtn">1) Ler frame selecionado</button>
+      <div id="frameInfo" class="muted" style="margin-top:6px;">Nenhum frame carregado.</div>
+    </div>
+
+    <div class="field">
+      <label for="screenshot">2) Upload do print desenvolvido</label>
+      <input id="screenshot" type="file" accept="image/png,image/jpeg,image/webp" />
+    </div>
+
+    <div class="field">
+      <label for="sensitivity">3) Sensibilidade do diff: <span id="sensValue">0.20</span></label>
+      <input id="sensitivity" type="range" min="0.05" max="0.6" step="0.01" value="0.2" />
+      <div class="muted">Maior sensibilidade detecta diferenças menores.</div>
+    </div>
+
+    <div class="field inline">
+      <input id="useAI" type="checkbox" />
+      <label for="useAI" style="margin:0;">Usar IA para classificar inconsistências</label>
+    </div>
+
+    <div class="field">
+      <label for="aiEndpoint">Endpoint IA (opcional)</label>
+      <input id="aiEndpoint" type="url" placeholder="https://seu-endpoint/classify" />
+      <div class="muted">O endpoint deve receber JSON e retornar array de inconsistências.</div>
+    </div>
+
+    <div class="field">
+      <button id="runBtn">4) Gerar Auditoria</button>
+    </div>
+
+    <div id="status">Pronto para iniciar.</div>
+
+    <script>
+      const state = {
+        frame: null,
+        frameBytes: null,
+        structure: null,
+        screenshotBytes: null,
+      };
+
+      const statusEl = document.getElementById("status");
+      const frameInfoEl = document.getElementById("frameInfo");
+      const sensInput = document.getElementById("sensitivity");
+      const sensValue = document.getElementById("sensValue");
+
+      sensInput.addEventListener("input", () => {
+        sensValue.textContent = Number(sensInput.value).toFixed(2);
+      });
+
+      function setStatus(message) {
+        statusEl.textContent = message;
+      }
+
+      function toUint8Array(buffer) {
+        if (buffer instanceof Uint8Array) return buffer;
+        return new Uint8Array(buffer);
+      }
+
+      async function decodeImage(bytes) {
+        const blob = new Blob([bytes]);
+        const bitmap = await createImageBitmap(blob);
+        return bitmap;
+      }
+
+      function imageDataFromBitmap(bitmap, width, height) {
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        ctx.drawImage(bitmap, 0, 0, width, height);
+        return ctx.getImageData(0, 0, width, height);
+      }
+
+      function getLuma(r, g, b) {
+        return 0.299 * r + 0.587 * g + 0.114 * b;
+      }
+
+      function computeDiffRegions(designData, screenshotData, width, height, sensitivity) {
+        const total = width * height;
+        const binary = new Uint8Array(total);
+        const threshold = Math.max(3, Math.round(255 * sensitivity));
+
+        for (let i = 0; i < total; i++) {
+          const p = i * 4;
+          const dr = Math.abs(designData.data[p] - screenshotData.data[p]);
+          const dg = Math.abs(designData.data[p + 1] - screenshotData.data[p + 1]);
+          const db = Math.abs(designData.data[p + 2] - screenshotData.data[p + 2]);
+          const dl = Math.abs(
+            getLuma(designData.data[p], designData.data[p + 1], designData.data[p + 2]) -
+            getLuma(screenshotData.data[p], screenshotData.data[p + 1], screenshotData.data[p + 2])
+          );
+          const score = (dr + dg + db) / 3 * 0.7 + dl * 0.3;
+          if (score > threshold) binary[i] = 1;
+        }
+
+        const visited = new Uint8Array(total);
+        const minArea = Math.max(120, Math.round((width * height) * 0.00018));
+        const regions = [];
+
+        const dirs = [1, -1, width, -width];
+        for (let i = 0; i < total; i++) {
+          if (!binary[i] || visited[i]) continue;
+          let minX = width, minY = height, maxX = 0, maxY = 0, area = 0;
+          const queue = [i];
+          visited[i] = 1;
+
+          while (queue.length) {
+            const idx = queue.pop();
+            const x = idx % width;
+            const y = Math.floor(idx / width);
+            area++;
+            if (x < minX) minX = x;
+            if (y < minY) minY = y;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+
+            for (const d of dirs) {
+              const ni = idx + d;
+              if (ni < 0 || ni >= total) continue;
+              const nx = ni % width;
+              if ((d === 1 && nx === 0) || (d === -1 && nx === width - 1)) continue;
+              if (!binary[ni] || visited[ni]) continue;
+              visited[ni] = 1;
+              queue.push(ni);
+            }
+          }
+
+          if (area >= minArea) {
+            regions.push({ x: minX, y: minY, w: maxX - minX + 1, h: maxY - minY + 1, area });
+          }
+        }
+
+        regions.sort((a, b) => b.area - a.area);
+        return regions.slice(0, 30);
+      }
+
+      function defaultIssuesFromRegions(regions) {
+        return regions.map((region, idx) => ({
+          type: "visual_diff",
+          title: `Diferença visual #${idx + 1}`,
+          message: "Há uma divergência entre o design e a implementação nessa área.",
+          severity: region.area > 1200 ? "high" : region.area > 500 ? "medium" : "low",
+          coordinates: { x: region.x, y: region.y, w: region.w, h: region.h },
+          tags: ["VISUAL", "LAYOUT"]
+        }));
+      }
+
+      async function classifyWithAI(endpoint, payload, fallbackIssues) {
+        try {
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          });
+
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const data = await res.json();
+          if (!Array.isArray(data)) throw new Error("Resposta IA inválida");
+
+          return data.map((issue, idx) => ({
+            type: issue.type || fallbackIssues[idx]?.type || "visual_diff",
+            title: issue.title || fallbackIssues[idx]?.title || `Diferença #${idx + 1}`,
+            message: issue.message || fallbackIssues[idx]?.message,
+            severity: issue.severity || fallbackIssues[idx]?.severity || "medium",
+            coordinates: issue.coordinates || fallbackIssues[idx]?.coordinates,
+            tags: issue.tags || fallbackIssues[idx]?.tags || ["VISUAL"]
+          })).filter((x) => x.coordinates);
+        } catch (error) {
+          setStatus(`Falha na IA (${error.message}). Usando classificação local.`);
+          return fallbackIssues;
+        }
+      }
+
+      document.getElementById("selectFrameBtn").addEventListener("click", () => {
+        setStatus("Lendo frame selecionado...");
+        parent.postMessage({ pluginMessage: { type: "get-selection" } }, "*");
+      });
+
+      document.getElementById("screenshot").addEventListener("change", async (event) => {
+        const file = event.target.files[0];
+        if (!file) return;
+        state.screenshotBytes = new Uint8Array(await file.arrayBuffer());
+        setStatus(`Print carregado: ${file.name}`);
+      });
+
+      document.getElementById("runBtn").addEventListener("click", async () => {
+        if (!state.frame || !state.frameBytes || !state.screenshotBytes) {
+          setStatus("Carregue o frame e o print antes de gerar a auditoria.");
+          return;
+        }
+
+        const runBtn = document.getElementById("runBtn");
+        runBtn.disabled = true;
+        setStatus("Comparando design vs print...");
+
+        try {
+          const frameImage = await decodeImage(state.frameBytes);
+          const screenshot = await decodeImage(state.screenshotBytes);
+
+          const width = Math.round(state.frame.width);
+          const height = Math.round(state.frame.height);
+          const designData = imageDataFromBitmap(frameImage, width, height);
+          const screenshotData = imageDataFromBitmap(screenshot, width, height);
+
+          const sensitivity = Number(document.getElementById("sensitivity").value);
+          const regions = computeDiffRegions(designData, screenshotData, width, height, sensitivity);
+
+          if (!regions.length) {
+            setStatus("Nenhuma inconsistência relevante encontrada com esse threshold.");
+            runBtn.disabled = false;
+            return;
+          }
+
+          let issues = defaultIssuesFromRegions(regions);
+          const useAI = document.getElementById("useAI").checked;
+          const endpoint = document.getElementById("aiEndpoint").value.trim();
+
+          if (useAI && endpoint) {
+            setStatus("Classificando inconsistências com IA...");
+            issues = await classifyWithAI(endpoint, {
+              design_structure: state.structure,
+              diff_regions: regions.map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h }))
+            }, issues);
+          }
+
+          parent.postMessage({
+            pluginMessage: {
+              type: "create-audit",
+              payload: {
+                frameInfo: state.frame,
+                screenshotBytes: state.screenshotBytes,
+                issues
+              }
+            }
+          }, "*");
+
+          setStatus(`Gerando frame de auditoria com ${issues.length} inconsistências...`);
+        } catch (error) {
+          setStatus(`Erro durante processamento: ${error.message}`);
+        } finally {
+          runBtn.disabled = false;
+        }
+      });
+
+      window.onmessage = (event) => {
+        const msg = event.data.pluginMessage;
+        if (!msg) return;
+
+        if (msg.type === "selection-error") {
+          setStatus(msg.message);
+          return;
+        }
+
+        if (msg.type === "selection-data") {
+          state.frame = msg.frame;
+          state.frameBytes = toUint8Array(msg.imageBytes);
+          state.structure = msg.structure;
+          frameInfoEl.textContent = `${msg.frame.name} • ${Math.round(msg.frame.width)}x${Math.round(msg.frame.height)}`;
+          setStatus("Frame carregado com sucesso. Faça upload do print para continuar.");
+          return;
+        }
+
+        if (msg.type === "runtime-error") {
+          setStatus(`Erro no plugin: ${msg.message}`);
+        }
+      };
+    </script>
+  </body>
+</html>
